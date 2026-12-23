@@ -92,6 +92,14 @@ export function scanRustCodeForSorobanRisks(baseDir: string): SecurityAuditResul
         continue; // skip comments
       }
 
+      const prevTrimmed = i > 0 ? lines[i - 1].trim() : '';
+      if (
+        trimmed.includes('soroban-guard-ignore') ||
+        prevTrimmed.includes('soroban-guard-ignore')
+      ) {
+        continue; // inline suppression
+      }
+
       if (trimmed.includes('#[contractimpl]')) {
         insideContractImpl = true;
       }
@@ -220,6 +228,88 @@ export function scanRustCodeForSorobanRisks(baseDir: string): SecurityAuditResul
             snippet: trimmed,
             remediation:
               'Ensure `from.require_auth()` is invoked before executing any token client transfer.',
+          });
+        }
+      }
+
+      // Check Rule: Explicit panic! / todo! / unimplemented! macro
+      if (
+        (trimmed.includes('panic!(') ||
+          trimmed.includes('todo!(') ||
+          trimmed.includes('unimplemented!(')) &&
+        !isTestFile
+      ) {
+        findings.push({
+          ruleId: 'SOROBAN-PANIC-02',
+          severity: 'MEDIUM',
+          title: 'Explicit Panic Macro (`panic!` / `todo!` / `unimplemented!`)',
+          description:
+            'Explicit panic macros abort contract execution without structured error codes, making client diagnostics and recovery harder.',
+          file: relPath,
+          line: lineNum,
+          snippet: trimmed,
+          remediation:
+            'Replace `panic!` / `todo!` with a typed `#[contracterror]` variant returned via `Result<T, Error>`.',
+        });
+      }
+
+      // Check Rule: Unauthenticated upgrade / admin mutation entrypoint
+      if (
+        trimmed.startsWith('pub fn ') &&
+        /\b(upgrade|update_wasm|set_admin|transfer_ownership)\s*\(/.test(trimmed) &&
+        !isTestFile
+      ) {
+        const fnWindow = lines
+          .slice(i, Math.min(i + 25, lines.length))
+          .filter((l) => !l.trim().startsWith('//') && !l.trim().startsWith('/*'))
+          .join('\n');
+
+        if (!fnWindow.includes('.require_auth(') && !fnWindow.includes('.require_auth_for_args(')) {
+          findings.push({
+            ruleId: 'SOROBAN-UPGRADE-01',
+            severity: 'CRITICAL',
+            title: 'Unauthenticated Contract Upgrade / Admin Mutation',
+            description:
+              'Privileged lifecycle entrypoint (`upgrade` / `set_admin` / `transfer_ownership`) lacks `require_auth()` enforcement, allowing any caller to hijack or brick the contract.',
+            file: relPath,
+            line: lineNum,
+            snippet: trimmed,
+            remediation:
+              'Read the stored admin address and call `admin.require_auth()` before updating WASM or admin keys.',
+          });
+        }
+      }
+
+      // Check Rule: Cross-contract call before storage write (reentrancy / CEI violation)
+      if (
+        (trimmed.includes('env.invoke_contract(') ||
+          trimmed.includes('env.deployer().update_current_contract_wasm(') ||
+          trimmed.includes('token_client.transfer(') ||
+          trimmed.includes('client.transfer(')) &&
+        !isTestFile
+      ) {
+        const postCallLines = lines
+          .slice(i + 1, Math.min(i + 15, lines.length))
+          .filter((l) => !l.trim().startsWith('//') && !l.trim().startsWith('/*'));
+
+        const writesAfterCall = postCallLines.some((l) => {
+          const t = l.trim();
+          if (t.startsWith('pub fn ') || t.startsWith('fn ')) return false;
+          return t.includes('env.storage()') && t.includes('.set(');
+        });
+
+        if (writesAfterCall) {
+          findings.push({
+            ruleId: 'SOROBAN-REENTRANCY-01',
+            severity: 'HIGH',
+            title: 'State Mutation After Cross-Contract Call (CEI Violation)',
+            description:
+              'Contract writes to ledger storage after performing an external `invoke_contract` or token transfer, violating Checks-Effects-Interactions and risking reentrancy/state-desync.',
+            file: relPath,
+            line: lineNum,
+            snippet: trimmed,
+            remediation:
+              'Commit all `env.storage().*().set(...)` state updates before invoking external contracts.',
           });
         }
       }

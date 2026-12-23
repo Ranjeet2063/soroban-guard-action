@@ -1,9 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
-import { analyzeWasmFiles } from '../src/analyzer/wasm.js';
+import { analyzeWasmFiles, inspectWasmBinary } from '../src/analyzer/wasm.js';
 import { scanRustCodeForSorobanRisks } from '../src/analyzer/security.js';
 import { generateMarkdownReport } from '../src/reporter/markdown.js';
+import { generateSarifReport } from '../src/reporter/sarif.js';
 
 const TEST_DIR = path.join(__dirname, 'mock_contract');
 
@@ -122,5 +123,82 @@ describe('Soroban Guard Test Suite', () => {
     const md = generateMarkdownReport(auditResult, emptySecurity, 64);
     expect(md).toContain('CI AUDIT FAILED');
     expect(md).toContain('100 KB');
+  });
+
+  it('detects unauthenticated upgrade, reentrancy CEI violation, and panic macros', () => {
+    const code = `
+      pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+          env.deployer().update_current_contract_wasm(new_wasm_hash);
+          env.storage().instance().set(&DataKey::Version, &2u32);
+      }
+      pub fn bad_withdraw(env: Env, target: Address) {
+          env.invoke_contract::<Val>(&target, &symbol_short!("cb"), vec![&env]);
+          env.storage().persistent().set(&DataKey::Paid, &true);
+          panic!("unreachable");
+      }
+    `;
+    fs.writeFileSync(path.join(TEST_DIR, 'upgrade_reentrancy.rs'), code);
+
+    const result = scanRustCodeForSorobanRisks(TEST_DIR);
+    expect(result.findings.some((f) => f.ruleId === 'SOROBAN-UPGRADE-01')).toBe(true);
+    expect(result.findings.some((f) => f.ruleId === 'SOROBAN-REENTRANCY-01')).toBe(true);
+    expect(result.findings.some((f) => f.ruleId === 'SOROBAN-PANIC-02')).toBe(true);
+  });
+
+  it('respects // soroban-guard-ignore inline suppression', () => {
+    const code = `
+      pub fn safe_helper(env: Env) {
+          env.storage().instance().extend_ttl(100, 1000);
+          // soroban-guard-ignore
+          let val = env.storage().instance().get::<_, u32>(&DataKey::Count).unwrap();
+      }
+    `;
+    fs.writeFileSync(path.join(TEST_DIR, 'suppressed.rs'), code);
+
+    const result = scanRustCodeForSorobanRisks(TEST_DIR);
+    expect(result.findings.some((f) => f.ruleId === 'SOROBAN-PANIC-01')).toBe(false);
+  });
+
+  it('parses real WASM binary sections for debug symbols and Soroban spec metadata', () => {
+    const encodeCustomSection = (name: string): Buffer => {
+      const nameBuf = Buffer.from(name, 'utf8');
+      const payload = Buffer.concat([Buffer.from([nameBuf.length]), nameBuf]);
+      return Buffer.concat([Buffer.from([0x00, payload.length]), payload]);
+    };
+
+    const header = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    const releaseWasm = Buffer.concat([header, encodeCustomSection('contractspecv0')]);
+    const debugWasm = Buffer.concat([
+      header,
+      encodeCustomSection('contractspecv0'),
+      encodeCustomSection('.debug_info'),
+    ]);
+
+    const releaseSummary = inspectWasmBinary(releaseWasm);
+    expect(releaseSummary.isValidWasm).toBe(true);
+    expect(releaseSummary.hasSorobanSpec).toBe(true);
+    expect(releaseSummary.hasDebugSymbols).toBe(false);
+
+    const debugSummary = inspectWasmBinary(debugWasm);
+    expect(debugSummary.isValidWasm).toBe(true);
+    expect(debugSummary.hasSorobanSpec).toBe(true);
+    expect(debugSummary.hasDebugSymbols).toBe(true);
+  });
+
+  it('generates valid SARIF v2.1.0 report with mapped severities', () => {
+    const code = `
+      pub fn set_admin(env: Env, new_admin: Address) {
+          env.storage().instance().set(&DataKey::Admin, &new_admin);
+          env.storage().instance().extend_ttl(100, 1000);
+      }
+    `;
+    fs.writeFileSync(path.join(TEST_DIR, 'sarif_target.rs'), code);
+
+    const result = scanRustCodeForSorobanRisks(TEST_DIR);
+    const sarif = JSON.parse(generateSarifReport(result, '1.3.0'));
+    expect(sarif.version).toBe('2.1.0');
+    expect(sarif.runs[0].tool.driver.name).toBe('Soroban Guard');
+    expect(sarif.runs[0].tool.driver.version).toBe('1.3.0');
+    expect(sarif.runs[0].results.some((r: any) => r.ruleId === 'SOROBAN-UPGRADE-01' && r.level === 'error')).toBe(true);
   });
 });

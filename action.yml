@@ -26,6 +26,10 @@ inputs:
     description: 'Whether to post an automated PR comment report.'
     required: false
     default: 'true'
+  sarif_output_path:
+    description: 'Optional file path to write a SARIF v2.1.0 security report (e.g. soroban-guard.sarif).'
+    required: false
+    default: ''
   github_token:
     description: 'GitHub token for PR comment status reporting (e.g. secrets.GITHUB_TOKEN).'
     required: false
@@ -36,6 +40,8 @@ outputs:
     description: 'Total analyzed WASM size in KB.'
   security_warnings_count:
     description: 'Total number of potential security issues detected.'
+  sarif_file:
+    description: 'Path to the generated SARIF v2.1.0 report (if sarif_output_path is set).'
   status:
     description: 'Audit status: passed, warning, or failed.'
 

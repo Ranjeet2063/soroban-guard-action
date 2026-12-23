@@ -20411,11 +20411,56 @@ function info(message) {
 }
 
 // src/index.ts
+var fs5 = __toESM(require("fs"));
 var path3 = __toESM(require("path"));
 
 // src/analyzer/wasm.ts
 var fs3 = __toESM(require("fs"));
 var path = __toESM(require("path"));
+function readLeb128(buf, offset) {
+  let result = 0;
+  let shift = 0;
+  let pos = offset;
+  while (pos < buf.length && shift < 35) {
+    const byte = buf[pos++];
+    result |= (byte & 127) << shift;
+    if ((byte & 128) === 0) {
+      return { value: result >>> 0, nextOffset: pos };
+    }
+    shift += 7;
+  }
+  return null;
+}
+function inspectWasmBinary(buf) {
+  if (buf.length < 8 || buf[0] !== 0 || buf[1] !== 97 || buf[2] !== 115 || buf[3] !== 109 || buf[4] !== 1 || buf[5] !== 0 || buf[6] !== 0 || buf[7] !== 0) {
+    return { isValidWasm: false, hasDebugSymbols: false, hasSorobanSpec: false };
+  }
+  let hasDebugSymbols = false;
+  let hasSorobanSpec = false;
+  let pos = 8;
+  while (pos < buf.length) {
+    const sectionId = buf[pos++];
+    const sizeInfo = readLeb128(buf, pos);
+    if (!sizeInfo) break;
+    const sectionStart = sizeInfo.nextOffset;
+    const sectionEnd = sectionStart + sizeInfo.value;
+    if (sectionEnd > buf.length) break;
+    if (sectionId === 0) {
+      const nameLenInfo = readLeb128(buf, sectionStart);
+      if (nameLenInfo && nameLenInfo.nextOffset + nameLenInfo.value <= sectionEnd) {
+        const name = buf.subarray(nameLenInfo.nextOffset, nameLenInfo.nextOffset + nameLenInfo.value).toString("utf8");
+        if (name === "name" || name.startsWith(".debug_") || name.startsWith("reloc.")) {
+          hasDebugSymbols = true;
+        }
+        if (name === "contractspecv0" || name === "contractmetav0" || name === "contractenvmetav0") {
+          hasSorobanSpec = true;
+        }
+      }
+    }
+    pos = sectionEnd;
+  }
+  return { isValidWasm: true, hasDebugSymbols, hasSorobanSpec };
+}
 function findWasmFiles(dir, fileList = []) {
   if (!fs3.existsSync(dir)) {
     return fileList;
@@ -20439,22 +20484,26 @@ function analyzeWasmFiles(baseDir, maxWasmSizeKb) {
   let totalSizeKb = 0;
   let hasExceeded = false;
   for (const wPath of wasmPaths) {
-    const stats = fs3.statSync(wPath);
-    const sizeBytes = stats.size;
+    const buf = fs3.readFileSync(wPath);
+    const sizeBytes = buf.length;
     const sizeKb = Number((sizeBytes / 1024).toFixed(2));
     const exceedsThreshold = sizeKb > maxWasmSizeKb;
     if (exceedsThreshold) {
       hasExceeded = true;
     }
     totalSizeKb += sizeKb;
-    const isOptimized = !wPath.includes("debug") && (wPath.includes("optimized") || sizeKb < 100);
+    const binary = inspectWasmBinary(buf);
+    const isOptimized = binary.isValidWasm ? !binary.hasDebugSymbols && !wPath.includes("debug") : !wPath.includes("debug") && (wPath.includes("optimized") || sizeKb < 100);
     artifacts.push({
       fileName: path.basename(wPath),
       filePath: wPath,
       sizeBytes,
       sizeKb,
       isOptimized,
-      exceedsThreshold
+      exceedsThreshold,
+      isValidWasm: binary.isValidWasm,
+      hasDebugSymbols: binary.hasDebugSymbols,
+      hasSorobanSpec: binary.hasSorobanSpec
     });
   }
   return {
@@ -20518,6 +20567,10 @@ function scanRustCodeForSorobanRisks(baseDir) {
       const trimmed = line.trim();
       const lineNum = i + 1;
       if (trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*")) {
+        continue;
+      }
+      const prevTrimmed = i > 0 ? lines[i - 1].trim() : "";
+      if (trimmed.includes("soroban-guard-ignore") || prevTrimmed.includes("soroban-guard-ignore")) {
         continue;
       }
       if (trimmed.includes("#[contractimpl]")) {
@@ -20586,6 +20639,53 @@ function scanRustCodeForSorobanRisks(baseDir) {
             line: lineNum,
             snippet: trimmed,
             remediation: "Ensure `from.require_auth()` is invoked before executing any token client transfer."
+          });
+        }
+      }
+      if ((trimmed.includes("panic!(") || trimmed.includes("todo!(") || trimmed.includes("unimplemented!(")) && !isTestFile) {
+        findings.push({
+          ruleId: "SOROBAN-PANIC-02",
+          severity: "MEDIUM",
+          title: "Explicit Panic Macro (`panic!` / `todo!` / `unimplemented!`)",
+          description: "Explicit panic macros abort contract execution without structured error codes, making client diagnostics and recovery harder.",
+          file: relPath,
+          line: lineNum,
+          snippet: trimmed,
+          remediation: "Replace `panic!` / `todo!` with a typed `#[contracterror]` variant returned via `Result<T, Error>`."
+        });
+      }
+      if (trimmed.startsWith("pub fn ") && /\b(upgrade|update_wasm|set_admin|transfer_ownership)\s*\(/.test(trimmed) && !isTestFile) {
+        const fnWindow = lines.slice(i, Math.min(i + 25, lines.length)).filter((l) => !l.trim().startsWith("//") && !l.trim().startsWith("/*")).join("\n");
+        if (!fnWindow.includes(".require_auth(") && !fnWindow.includes(".require_auth_for_args(")) {
+          findings.push({
+            ruleId: "SOROBAN-UPGRADE-01",
+            severity: "CRITICAL",
+            title: "Unauthenticated Contract Upgrade / Admin Mutation",
+            description: "Privileged lifecycle entrypoint (`upgrade` / `set_admin` / `transfer_ownership`) lacks `require_auth()` enforcement, allowing any caller to hijack or brick the contract.",
+            file: relPath,
+            line: lineNum,
+            snippet: trimmed,
+            remediation: "Read the stored admin address and call `admin.require_auth()` before updating WASM or admin keys."
+          });
+        }
+      }
+      if ((trimmed.includes("env.invoke_contract(") || trimmed.includes("env.deployer().update_current_contract_wasm(") || trimmed.includes("token_client.transfer(") || trimmed.includes("client.transfer(")) && !isTestFile) {
+        const postCallLines = lines.slice(i + 1, Math.min(i + 15, lines.length)).filter((l) => !l.trim().startsWith("//") && !l.trim().startsWith("/*"));
+        const writesAfterCall = postCallLines.some((l) => {
+          const t = l.trim();
+          if (t.startsWith("pub fn ") || t.startsWith("fn ")) return false;
+          return t.includes("env.storage()") && t.includes(".set(");
+        });
+        if (writesAfterCall) {
+          findings.push({
+            ruleId: "SOROBAN-REENTRANCY-01",
+            severity: "HIGH",
+            title: "State Mutation After Cross-Contract Call (CEI Violation)",
+            description: "Contract writes to ledger storage after performing an external `invoke_contract` or token transfer, violating Checks-Effects-Interactions and risking reentrancy/state-desync.",
+            file: relPath,
+            line: lineNum,
+            snippet: trimmed,
+            remediation: "Commit all `env.storage().*().set(...)` state updates before invoking external contracts."
           });
         }
       }
@@ -20692,6 +20792,72 @@ ${item.snippet}
   md += `> [**Unlock SentinelGuard Cloud Pro on GitHub Marketplace \u2192**](https://github.com/Ranjeet2063/sentinelguard-saas)
 `;
   return md;
+}
+
+// src/reporter/sarif.ts
+function mapSeverityToSarifLevel(severity) {
+  switch (severity) {
+    case "CRITICAL":
+    case "HIGH":
+      return "error";
+    case "MEDIUM":
+      return "warning";
+    case "LOW":
+    case "INFO":
+    default:
+      return "note";
+  }
+}
+function generateSarifReport(securityResult, toolVersion = "1.3.0") {
+  const seenRules = /* @__PURE__ */ new Map();
+  for (const finding of securityResult.findings) {
+    if (!seenRules.has(finding.ruleId)) {
+      seenRules.set(finding.ruleId, {
+        id: finding.ruleId,
+        name: finding.ruleId,
+        shortDescription: { text: finding.title },
+        help: { text: `${finding.description}
+
+Remediation: ${finding.remediation}` }
+      });
+    }
+  }
+  const sarif = {
+    $schema: "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+    version: "2.1.0",
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: "Soroban Guard",
+            version: toolVersion,
+            informationUri: "https://github.com/Ranjeet2063/soroban-guard-action",
+            rules: Array.from(seenRules.values())
+          }
+        },
+        results: securityResult.findings.map((finding) => ({
+          ruleId: finding.ruleId,
+          level: mapSeverityToSarifLevel(finding.severity),
+          message: {
+            text: `${finding.title}: ${finding.description} Remediation: ${finding.remediation}`
+          },
+          locations: [
+            {
+              physicalLocation: {
+                artifactLocation: {
+                  uri: finding.file.replace(/\\/g, "/")
+                },
+                region: {
+                  startLine: Math.max(1, finding.line)
+                }
+              }
+            }
+          ]
+        }))
+      }
+    ]
+  };
+  return JSON.stringify(sarif, null, 2);
 }
 
 // node_modules/.pnpm/@actions+github@9.1.1/node_modules/@actions/github/lib/context.js
@@ -24909,6 +25075,7 @@ async function run() {
     const failOnSecurityWarning = getInput("fail_on_security_warning") === "true";
     const failOnSizeExceeded = getInput("fail_on_size_exceeded") !== "false";
     const commentOnPr = getInput("comment_on_pr") !== "false";
+    const sarifOutputPath = getInput("sarif_output_path") || "";
     const githubToken = getInput("github_token") || process.env.GITHUB_TOKEN;
     const targetDir = path3.resolve(process.cwd(), contractPathInput);
     info(`\u{1F50D} Soroban Guard scanning target directory: ${targetDir}`);
@@ -24920,9 +25087,16 @@ async function run() {
       `\u{1F52C} Security Audit Complete: ${securityResult.criticalCount} Critical, ${securityResult.highCount} High, ${securityResult.mediumCount} Medium`
     );
     const reportMarkdown = generateMarkdownReport(wasmResult, securityResult, maxWasmSizeKb);
+    if (sarifOutputPath) {
+      const resolvedSarif = path3.resolve(process.cwd(), sarifOutputPath);
+      fs5.writeFileSync(resolvedSarif, generateSarifReport(securityResult), "utf-8");
+      setOutput("sarif_file", resolvedSarif);
+      info(`\u{1F6E1}\uFE0F SARIF v2.1.0 report written to: ${resolvedSarif}`);
+    }
     setOutput("wasm_size_kb", wasmResult.totalSizeKb.toString());
     setOutput("security_warnings_count", securityResult.findings.length.toString());
-    const hasFailed = failOnSizeExceeded && wasmResult.hasExceeded || failOnSecurityWarning && (securityResult.criticalCount > 0 || securityResult.highCount > 0);
+    const securityBreached = failOnSecurityWarning && (securityResult.criticalCount > 0 || securityResult.highCount > 0);
+    const hasFailed = failOnSizeExceeded && wasmResult.hasExceeded || securityBreached;
     setOutput("status", hasFailed ? "failed" : "passed");
     if (commentOnPr && githubToken) {
       await postOrUpdatePRComment(githubToken, reportMarkdown);
@@ -24930,12 +25104,16 @@ async function run() {
       info("PR comment requested but no github_token provided. Skipping comment dispatch.");
     }
     if (hasFailed) {
-      if (wasmResult.hasExceeded) {
-        setFailed(`WASM size exceeded maximum threshold of ${maxWasmSizeKb} KB!`);
+      const reasons = [];
+      if (failOnSizeExceeded && wasmResult.hasExceeded) {
+        reasons.push(`WASM size exceeded maximum threshold of ${maxWasmSizeKb} KB!`);
       }
-      if (failOnSecurityWarning && securityResult.criticalCount > 0) {
-        setFailed(`Critical Soroban security violations detected! Please remediate before merging.`);
+      if (securityBreached) {
+        reasons.push(
+          `Soroban security violations detected (${securityResult.criticalCount} Critical, ${securityResult.highCount} High)!`
+        );
       }
+      setFailed(reasons.join(" "));
     } else {
       info("\u2705 Soroban Guard checks completed successfully!");
     }
